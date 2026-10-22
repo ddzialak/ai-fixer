@@ -18,6 +18,7 @@ from gi.repository import Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
 
 import dictation  # noqa: E402
 import offline_translate  # noqa: E402
+import tts  # noqa: E402
 
 APP_ID = "com.github.aifixer"
 CONFIG_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")), "ai-fixer")
@@ -36,6 +37,9 @@ DEFAULT_CONFIG = {
     "anthropic_model": PROVIDERS["anthropic"]["default_model"],
     "last_action": "correct",
     "translate": False,
+    # read the translation aloud as soon as it appears (Piper voices, see setup-tts.sh)
+    "speak_translation": False,
+    "tts_voices": dict(tts.DEFAULT_VOICES),
     # engine for --translate-only: "offline" (local OPUS-MT model, see setup-offline.sh) or "ai"
     "translate_only_engine": "offline",
     # Whisper model for dictation (faster-whisper name), see setup-dictation.sh
@@ -359,8 +363,11 @@ class MainWindow(PopupWindow):
         self.last_result = None
         self.queued_action = None
         self.translate_target = "Polish"
+        self.translation_gen = 0  # bumped on every offline translation, so stale results are dropped
+        self.offline_source = None  # (input text, target language) already handed to the offline translator
         self.recorder = None
         self.recording_lang = None
+        self.speaker = tts.Speaker()
 
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin_top=12, margin_bottom=12,
                       margin_start=12, margin_end=12)
@@ -410,9 +417,14 @@ class MainWindow(PopupWindow):
         self.diff_btn.connect("toggled", lambda *_: self.render_output())
         bar.append(self.diff_btn)
         self.translate_btn = Gtk.ToggleButton(label="Translate", active=bool(self.cfg.get("translate")),
-                                              tooltip_text="Also show the result translated: Polish → English, otherwise → Polish")
+                                              tooltip_text="Also show the result translated: Polish → English, otherwise → Polish "
+                                              "(input translated first with the offline model if installed, then corrected by AI)")
         self.translate_btn.connect("toggled", self.on_translate_toggled)
         bar.append(self.translate_btn)
+        self.speak_btn = Gtk.ToggleButton(label="🔊", active=bool(self.cfg.get("speak_translation")),
+                                          tooltip_text="Read the translation aloud as soon as it appears")
+        self.speak_btn.connect("toggled", self.on_speak_toggled)
+        bar.append(self.speak_btn)
         copy_btn = Gtk.Button(label="Copy", tooltip_text="Copy result to clipboard (Ctrl+Shift+C)")
         copy_btn.connect("clicked", lambda *_: self.copy_result())
         bar.append(copy_btn)
@@ -439,10 +451,15 @@ class MainWindow(PopupWindow):
         keys.connect("key-pressed", self.on_key)
         self.add_controller(keys)
 
-        self.connect("close-request", lambda *_: self.cancel_dictation())
+        self.connect("close-request", self.on_close_request)
         self.update_status()
         self.highlight_last_action()
         self.input.grab_focus()
+
+    def on_close_request(self, _win):
+        self.cancel_dictation()
+        self.speaker.stop()
+        return False  # True would block closing
 
     def on_grabbed(self, source):
         self.clear_output()
@@ -453,6 +470,9 @@ class MainWindow(PopupWindow):
         """Drop the previous response so it is not mistaken for the result of the new text."""
         self.last_input = ""
         self.last_result = None
+        self.translation_gen += 1
+        self.offline_source = None
+        self.speaker.stop()
         for view in (self.output, self.translation, self.explanation):
             view.get_buffer().set_text("")
 
@@ -607,18 +627,27 @@ class MainWindow(PopupWindow):
     def run_action(self, action, source_lang=None):
         if action not in PROMPTS:
             action = "correct"
+        text = buffer_text(self.input).strip()
+        offline = False
+        if text and self.translate_btn.get_active():
+            self.translate_target = translation_target(text, source_lang)
+            # translate the input first with the fast local model, without waiting for the AI
+            offline = self.offline_pair() is not None
+            if offline and (text, self.translate_target) != self.offline_source:
+                self.offline_source = (text, self.translate_target)
+                self.translate_offline(text)
         if self.busy:  # run once the current request finishes (e.g. new text grabbed meanwhile)
             self.queued_action = (action, source_lang)
             return
         self.remember_action(action)
-        text = buffer_text(self.input).strip()
         if not text:
             self.update_status("Nothing to process")
             return
         self.explanation.get_buffer().set_text("")
-        self.translation.get_buffer().set_text("")
-        self.translate_target = translation_target(text, source_lang)
-        system = PROMPTS[action] + (make_translate_rule(self.translate_target) if self.translate_btn.get_active() else "")
+        ai_translate = self.translate_btn.get_active() and not offline
+        if ai_translate:
+            self.translation.get_buffer().set_text("")
+        system = PROMPTS[action] + (make_translate_rule(self.translate_target) if ai_translate else "")
         self.request(system, text, self.on_result)
 
     def request(self, system, text, callback):
@@ -655,9 +684,11 @@ class MainWindow(PopupWindow):
         self.last_result, explanation, translation = result
         self.render_output()
         self.explanation.get_buffer().set_text(explanation)
-        self.translation.get_buffer().set_text(translation)
+        if translation:
+            self.show_translation(translation)
         self.update_status()
-        if self.translate_btn.get_active() and not translation:  # toggled mid-request or omitted by model
+        if self.translate_btn.get_active() and not translation and not self.offline_pair():
+            # toggled mid-request or omitted by model
             self.request(make_translate_prompt(self.translate_target), self.last_result, self.on_translation)
 
     def on_translate_toggled(self, btn):
@@ -668,15 +699,77 @@ class MainWindow(PopupWindow):
             save_config(self.cfg)
         except OSError as e:
             print(f"Cannot save config: {e}", file=sys.stderr)
-        if active and self.last_result and not buffer_text(self.translation).strip() and not self.busy:
+        if not active or buffer_text(self.translation).strip():
+            return
+        if not (text := buffer_text(self.input).strip()):
+            return
+        self.translate_target = translation_target(text)
+        if self.offline_pair():
+            self.offline_source = (text, self.translate_target)
+            self.translate_offline(text)
+        elif self.last_result and not self.busy:
             self.request(make_translate_prompt(self.translate_target), self.last_result, self.on_translation)
+
+    def offline_pair(self):
+        """(src, dst) for offline translation into self.translate_target, or None if it isn't available."""
+        src, dst = ("pl", "en") if self.translate_target == "English" else ("en", "pl")
+        if offline_translate.missing_requirements() or not offline_translate.model_installed(src, dst):
+            return None
+        return src, dst
+
+    def translate_offline(self, text):
+        """Translate text with the local model in a background thread (no AI round trip)."""
+        src, dst = self.offline_pair()
+        self.translation_gen += 1
+        generation = self.translation_gen
+
+        def worker():
+            try:
+                result, error = offline_translate.translate(text, src, dst), None
+            except Exception as e:  # noqa: BLE001 - show any failure to the user
+                result, error = None, str(e)
+            GLib.idle_add(self.on_offline_translated, generation, result, error)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def on_offline_translated(self, generation, result, error):
+        if generation == self.translation_gen:  # otherwise a newer translation is coming
+            if error:
+                self.translation.get_buffer().set_text(f"⚠ {error}")
+            else:
+                self.show_translation(result)
+        return False
+
+    def show_translation(self, text):
+        self.translation.get_buffer().set_text(text)
+        if self.speak_btn.get_active() and text.strip():
+            voice = self.speak_voice()
+            if problem := tts.missing_requirements(voice):
+                self.update_status(problem)
+            else:
+                self.speaker.speak(text, voice)
+
+    def speak_voice(self):
+        lang = "en" if self.translate_target == "English" else "pl"
+        return {**tts.DEFAULT_VOICES, **(self.cfg.get("tts_voices") or {})}[lang]
+
+    def on_speak_toggled(self, btn):
+        self.cfg["speak_translation"] = btn.get_active()
+        try:
+            save_config(self.cfg)
+        except OSError as e:
+            print(f"Cannot save config: {e}", file=sys.stderr)
+        if not btn.get_active():
+            self.speaker.stop()
+        elif problem := tts.missing_requirements(self.speak_voice()):
+            self.update_status(problem)
 
     def on_translation(self, _text, result, error):
         if error:
             self.translation.get_buffer().set_text(f"⚠ {error}")
             self.update_status("Error")
             return
-        self.translation.get_buffer().set_text(result[0])
+        self.show_translation(result[0])
         self.update_status()
 
     def render_output(self):
