@@ -222,10 +222,11 @@ def render_diff(buf, old, new):
             buf.insert_with_tags_by_name(buf.get_end_iter(), "".join(b[j1:j2]), "ins")
 
 
-def make_text_view(editable, expand=True):
+def make_text_view(editable, expand=True, on_speak=None):
+    """TextView in a frame; with on_speak, a 🔊 button in the bottom right corner calls on_speak()."""
     view = Gtk.TextView(editable=editable, cursor_visible=editable, wrap_mode=Gtk.WrapMode.WORD_CHAR)
     view.set_top_margin(8)
-    view.set_bottom_margin(8)
+    view.set_bottom_margin(40 if on_speak else 8)  # keep the last line scrollable above the button
     view.set_left_margin(8)
     view.set_right_margin(8)
     scroll = Gtk.ScrolledWindow(vexpand=expand, hexpand=True)
@@ -233,7 +234,17 @@ def make_text_view(editable, expand=True):
         scroll.set_min_content_height(100)
     scroll.set_child(view)
     frame = Gtk.Frame()
-    frame.set_child(scroll)
+    if on_speak:
+        overlay = Gtk.Overlay(child=scroll)
+        btn = Gtk.Button(icon_name="audio-volume-high-symbolic", tooltip_text="Read aloud",
+                         halign=Gtk.Align.END, valign=Gtk.Align.END, margin_end=6, margin_bottom=6)
+        btn.add_css_class("circular")
+        btn.add_css_class("osd")
+        btn.connect("clicked", lambda *_: on_speak())
+        overlay.add_overlay(btn)
+        frame.set_child(overlay)
+    else:
+        frame.set_child(scroll)
     return view, frame
 
 
@@ -332,6 +343,8 @@ class PopupWindow(Gtk.ApplicationWindow):
         self.cfg = load_config()
         self.last_grabbed = None
         self.grab_pending = grab
+        self.speaker = tts.Speaker()
+        self.connect("close-request", lambda *_: self.speaker.stop())
         # On Wayland the clipboard can only be read by a focused window, so wait for focus.
         self.connect("notify::is-active", self.on_active_changed)
 
@@ -377,6 +390,20 @@ class PopupWindow(Gtk.ApplicationWindow):
     def on_grabbed(self, source):
         raise NotImplementedError
 
+    def speak_voice(self, lang):
+        return {**tts.DEFAULT_VOICES, **(self.cfg.get("tts_voices") or {})}[lang]
+
+    def speak_now(self, text, lang=None):
+        """Read text aloud right away (🔊 button of a text field); lang ("pl"/"en") is detected if not given."""
+        if not text.strip():
+            return
+        lang = lang or ("pl" if offline_translate.looks_polish(text) else "en")
+        voice = self.speak_voice(lang)
+        if problem := tts.missing_requirements(voice):
+            self.status.set_text(problem)
+        else:
+            self.speaker.speak(text, voice)
+
 
 class MainWindow(PopupWindow):
     def __init__(self, app, grab=True):
@@ -390,7 +417,6 @@ class MainWindow(PopupWindow):
         self.offline_source = None  # (input text, target language) already handed to the offline translator
         self.recorder = None
         self.recording_lang = None
-        self.speaker = tts.Speaker()
         self.input_lang = "pl"
         self.spoken_input = None  # input text already read aloud (re-running an action doesn't repeat it)
 
@@ -398,7 +424,8 @@ class MainWindow(PopupWindow):
                       margin_start=12, margin_end=12)
         self.set_child(box)
 
-        self.input, input_frame = make_text_view(editable=True)
+        self.input, input_frame = make_text_view(editable=True,
+                                                 on_speak=lambda: self.speak_now(buffer_text(self.input)))
         box.append(input_frame)
 
         bar = Gtk.Box(spacing=8)
@@ -458,17 +485,19 @@ class MainWindow(PopupWindow):
         bar.append(settings_btn)
         box.append(bar)
 
-        self.output, output_frame = make_text_view(editable=False)
+        self.output, output_frame = make_text_view(editable=False, on_speak=self.speak_output)
         out_buf = self.output.get_buffer()
         out_buf.create_tag("del", strikethrough=True, foreground="#c01c28")
         out_buf.create_tag("ins", weight=Pango.Weight.BOLD, foreground="#26a269")
         box.append(output_frame)
 
-        self.translation, self.translation_frame = make_text_view(editable=False)
+        self.translation, self.translation_frame = make_text_view(
+            editable=False, on_speak=lambda: self.speak_now(buffer_text(self.translation)))
         self.translation_frame.set_visible(self.translate_btn.get_active())
         box.append(self.translation_frame)
 
-        self.explanation, explanation_frame = make_text_view(editable=False, expand=False)
+        self.explanation, explanation_frame = make_text_view(
+            editable=False, expand=False, on_speak=lambda: self.speak_now(buffer_text(self.explanation)))
         box.append(explanation_frame)
 
         keys = Gtk.EventControllerKey()
@@ -788,8 +817,9 @@ class MainWindow(PopupWindow):
         else:
             self.speaker.speak(text, voice)
 
-    def speak_voice(self, lang):
-        return {**tts.DEFAULT_VOICES, **(self.cfg.get("tts_voices") or {})}[lang]
+    def speak_output(self):
+        # with Diff on the buffer also holds the removed words - read the result itself
+        self.speak_now(self.last_result if self.last_result is not None else buffer_text(self.output))
 
     def on_speak_toggled(self, btn):
         self.cfg["speak_translation"] = btn.get_active()
@@ -834,7 +864,8 @@ class TranslateWindow(PopupWindow):
                       margin_start=12, margin_end=12)
         self.set_child(box)
 
-        self.input, input_frame = make_text_view(editable=True)
+        self.input, input_frame = make_text_view(editable=True,
+                                                 on_speak=lambda: self.speak_now(buffer_text(self.input)))
         box.append(input_frame)
 
         bar = Gtk.Box(spacing=8)
@@ -848,7 +879,8 @@ class TranslateWindow(PopupWindow):
         bar.append(copy_btn)
         box.append(bar)
 
-        self.output, output_frame = make_text_view(editable=False)
+        self.output, output_frame = make_text_view(editable=False,
+                                                   on_speak=lambda: self.speak_now(buffer_text(self.output)))
         box.append(output_frame)
 
         keys = Gtk.EventControllerKey()
@@ -992,8 +1024,8 @@ Options:
 Main window keys (Alt+N configurable): Alt+1/2/3 correct/shorten/improve, Alt+4/5 dictate PL/EN, Ctrl+Enter correct,
 Ctrl+Shift+C copy result, Enter stop dictation, Esc cancel dictation / close.
 Shortcuts, provider, models and API keys: {CONFIG_PATH}
-Setup: ./setup-offline.sh (offline translation), ./setup-dictation.sh (dictation),
-       ./install-shortcut.sh (GNOME shortcuts, see the script header)"""
+Setup: ./install-dependencies.sh (everything), or separately: ./setup-offline.sh (offline translation),
+       ./setup-dictation.sh (dictation), ./setup-tts.sh (reading aloud), ./install-shortcut.sh (GNOME shortcuts, see the script header)"""
 
 
 def check_args(argv):
