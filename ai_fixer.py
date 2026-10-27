@@ -561,6 +561,16 @@ class MainWindow(PopupWindow):
         if ctrl and keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
             self.run_action("correct")
             return True
+        if keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter) and self.get_focus() is self.input:
+            if mods == Gdk.ModifierType.ALT_MASK:  # Alt+Enter: new line
+                buf = self.input.get_buffer()
+                buf.delete_selection(True, True)
+                buf.insert_at_cursor("\n")
+                self.input.scroll_mark_onscreen(buf.get_insert())
+                return True
+            if not mods:  # Enter: run the last used action
+                self.run_action(self.cfg.get("last_action", "correct"))
+                return True
         if ctrl and shift and keyval in (Gdk.KEY_C, Gdk.KEY_c):
             self.copy_result()
             return True
@@ -1022,7 +1032,8 @@ Options:
   -h, --help          show this help
 
 Main window keys (Alt+N configurable): Alt+1/2/3 correct/shorten/improve, Alt+4/5 dictate PL/EN, Ctrl+Enter correct,
-Ctrl+Shift+C copy result, Enter stop dictation, Esc cancel dictation / close.
+Enter (in the input) run the last action, Alt+Enter new line, Ctrl+Shift+C copy result, Enter stop dictation,
+Esc cancel dictation / close.
 Shortcuts, provider, models and API keys: {CONFIG_PATH}
 Setup: ./install-dependencies.sh (everything), or separately: ./setup-offline.sh (offline translation),
        ./setup-dictation.sh (dictation), ./setup-tts.sh (reading aloud), ./install-shortcut.sh (GNOME shortcuts, see the script header)"""
