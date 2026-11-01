@@ -5,6 +5,7 @@ import difflib
 import json
 import os
 import re
+import subprocess
 import sys
 import threading
 import urllib.error
@@ -27,7 +28,11 @@ CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
 PROVIDERS = {
     "openai": {"label": "OpenAI (ChatGPT)", "default_model": "gpt-5-mini", "env": "OPENAI_API_KEY"},
     "anthropic": {"label": "Anthropic (Claude)", "default_model": "claude-haiku-4-5", "env": "ANTHROPIC_API_KEY"},
+    # local models served by Ollama (https://ollama.com); no API key, model chosen from the installed ones
+    "ollama": {"label": "Local (Ollama)", "default_model": "", "env": None},
 }
+OLLAMA_DEFAULT_HOST = "http://localhost:11434"
+OLLAMA_PULL_HINT = "ollama pull qwen2.5:14b"  # shown when no local model is installed
 
 DEFAULT_CONFIG = {
     "provider": "openai",
@@ -35,6 +40,9 @@ DEFAULT_CONFIG = {
     "openai_model": PROVIDERS["openai"]["default_model"],
     "anthropic_api_key": "",
     "anthropic_model": PROVIDERS["anthropic"]["default_model"],
+    # Ollama server URL (empty = $OLLAMA_HOST or http://localhost:11434) and the local model to use
+    "ollama_host": "",
+    "ollama_model": "",
     "last_action": "correct",
     "translate": False,
     # read the translation aloud as soon as it appears (Piper voices, see setup-tts.sh)
@@ -132,7 +140,35 @@ def save_config(cfg):
 
 
 def api_key_for(cfg, provider):
-    return cfg.get(f"{provider}_api_key") or os.environ.get(PROVIDERS[provider]["env"], "")
+    env = PROVIDERS[provider]["env"]
+    if env is None:  # local provider, no key needed
+        return None
+    return cfg.get(f"{provider}_api_key") or os.environ.get(env, "")
+
+
+def ollama_host(cfg):
+    host = (cfg.get("ollama_host") or os.environ.get("OLLAMA_HOST") or OLLAMA_DEFAULT_HOST).strip().rstrip("/")
+    if "://" not in host:
+        host = "http://" + host
+    return host
+
+
+def ollama_models(host):
+    """Names of the models installed in Ollama (`ollama ls`, then the HTTP API); [] when it is not available."""
+    try:
+        out = subprocess.run(["ollama", "ls"], capture_output=True, text=True, timeout=5,
+                             env={**os.environ, "OLLAMA_HOST": host})
+        if out.returncode == 0:
+            names = [line.split()[0] for line in out.stdout.splitlines()[1:] if line.strip()]
+            if names:
+                return names
+    except (OSError, subprocess.SubprocessError):
+        pass
+    try:
+        with urllib.request.urlopen(f"{host}/api/tags", timeout=5) as resp:
+            return [m["name"] for m in json.load(resp).get("models", [])]
+    except (OSError, ValueError, KeyError, TypeError):
+        return []
 
 
 def http_post_json(url, headers, payload, timeout=90):
@@ -178,6 +214,21 @@ def ask_anthropic(api_key, model, system, text):
     return "".join(b.get("text", "") for b in data["content"] if b.get("type") == "text").strip()
 
 
+def ask_ollama(host, model, system, text):
+    data = http_post_json(
+        f"{host}/api/chat",
+        {},
+        {
+            "model": model,
+            "stream": False,
+            "format": "json",
+            "messages": [{"role": "system", "content": system}, {"role": "user", "content": text}],
+        },
+        timeout=600,  # a large local model may need a while to load
+    )
+    return data["message"]["content"].strip()
+
+
 def parse_reply(raw):
     """Return (result, explanation, translation) from the model's JSON reply; fall back to raw text."""
     raw = raw.strip()
@@ -197,10 +248,15 @@ def parse_reply(raw):
 
 def ask_ai(cfg, system, text):
     provider = cfg["provider"]
+    model = cfg.get(f"{provider}_model") or PROVIDERS[provider]["default_model"]
+    if provider == "ollama":
+        if not model:
+            raise RuntimeError(f"No local model selected (install one with: {OLLAMA_PULL_HINT}). "
+                               "Open Settings (⚙) and choose it.")
+        return parse_reply(ask_ollama(ollama_host(cfg), model, system, text))
     key = api_key_for(cfg, provider)
     if not key:
         raise RuntimeError(f"No API key for {PROVIDERS[provider]['label']}. Open Settings (⚙) and set it.")
-    model = cfg.get(f"{provider}_model") or PROVIDERS[provider]["default_model"]
     fn = ask_openai if provider == "openai" else ask_anthropic
     return parse_reply(fn(key, model, system, text))
 
@@ -276,6 +332,9 @@ class SettingsWindow(Gtk.Window):
             grid.attach(Gtk.Label(label=f"<b>{info['label']}</b>", use_markup=True, xalign=0,
                                   margin_top=8), 0, row, 2, 1)
             row += 1
+            if pid == "ollama":
+                row = self.build_ollama_rows(grid, row, cfg)
+                continue
             grid.attach(Gtk.Label(label="API key:", xalign=0), 0, row, 1, 1)
             key = Gtk.PasswordEntry(show_peek_icon=True, hexpand=True)
             key.set_text(cfg.get(f"{pid}_api_key", ""))
@@ -315,6 +374,43 @@ class SettingsWindow(Gtk.Window):
         keys.connect("key-pressed", self.on_key)
         self.add_controller(keys)
 
+    def build_ollama_rows(self, grid, row, cfg):
+        """Host entry + a drop-down of the models installed in Ollama (looked up in the background)."""
+        grid.attach(Gtk.Label(label="Host:", xalign=0), 0, row, 1, 1)
+        self.ollama_host = Gtk.Entry(hexpand=True, text=cfg.get("ollama_host", ""))
+        self.ollama_host.set_placeholder_text(os.environ.get("OLLAMA_HOST") or OLLAMA_DEFAULT_HOST)
+        self.ollama_host.set_tooltip_text("Ollama server URL; empty = $OLLAMA_HOST or " + OLLAMA_DEFAULT_HOST)
+        grid.attach(self.ollama_host, 1, row, 1, 1)
+        row += 1
+        grid.attach(Gtk.Label(label="Model:", xalign=0), 0, row, 1, 1)
+        self.ollama_models = [cfg.get("ollama_model")] if cfg.get("ollama_model") else []
+        self.ollama_model = Gtk.DropDown.new_from_strings(self.ollama_models or ["looking for local models…"])
+        self.ollama_model.set_hexpand(True)
+        self.ollama_model.set_sensitive(bool(self.ollama_models))
+        self.ollama_model.set_tooltip_text(f"Models installed in Ollama (ollama ls); e.g. {OLLAMA_PULL_HINT}")
+        grid.attach(self.ollama_model, 1, row, 1, 1)
+        host = ollama_host(cfg)
+        threading.Thread(target=lambda: GLib.idle_add(self.on_ollama_models, ollama_models(host)),
+                         daemon=True).start()
+        return row + 1
+
+    def on_ollama_models(self, found):
+        if not self.get_visible():
+            return
+        current = self.cfg.get("ollama_model")
+        models = [m for m in found if m != current]
+        if current:
+            models.insert(0, current)
+        self.ollama_models = models
+        if models:
+            self.ollama_model.set_model(Gtk.StringList.new(models))
+            self.ollama_model.set_selected(0)
+            self.ollama_model.set_sensitive(True)
+        else:
+            self.ollama_model.set_model(Gtk.StringList.new(
+                [f"no local models found ({OLLAMA_PULL_HINT})"]))
+            self.ollama_model.set_sensitive(False)
+
     def on_key(self, _ctrl, keyval, _code, _state):
         if keyval == Gdk.KEY_Escape:
             self.close()
@@ -327,6 +423,9 @@ class SettingsWindow(Gtk.Window):
         for pid, (key, model) in self.entries.items():
             self.cfg[f"{pid}_api_key"] = key.get_text().strip()
             self.cfg[f"{pid}_model"] = model.get_text().strip() or PROVIDERS[pid]["default_model"]
+        self.cfg["ollama_host"] = self.ollama_host.get_text().strip()
+        if self.ollama_models:
+            self.cfg["ollama_model"] = self.ollama_models[self.ollama_model.get_selected()]
         try:
             save_config(self.cfg)
         except OSError as e:
@@ -535,8 +634,11 @@ class MainWindow(PopupWindow):
         if text is None:
             p = self.cfg["provider"]
             model = self.cfg.get(f"{p}_model") or PROVIDERS[p]["default_model"]
-            text = f"{PROVIDERS[p]['label']} · {model}"
-            if not api_key_for(self.cfg, p):
+            text = f"{PROVIDERS[p]['label']} · {model or '?'}"
+            if p == "ollama":
+                if not model:
+                    text += " · no model selected!"
+            elif not api_key_for(self.cfg, p):
                 text += " · no API key!"
         self.status.set_text(text)
 
@@ -1035,6 +1137,7 @@ Main window keys (Alt+N configurable): Alt+1/2/3 correct/shorten/improve, Alt+4/
 Enter (in the input) run the last action, Alt+Enter new line, Ctrl+Shift+C copy result, Enter stop dictation,
 Esc cancel dictation / close.
 Shortcuts, provider, models and API keys: {CONFIG_PATH}
+Providers: OpenAI, Anthropic, or a local model via Ollama (any installed model, e.g. {OLLAMA_PULL_HINT})
 Setup: ./install-dependencies.sh (everything), or separately: ./setup-offline.sh (offline translation),
        ./setup-dictation.sh (dictation), ./setup-tts.sh (reading aloud), ./install-shortcut.sh (GNOME shortcuts, see the script header)"""
 
