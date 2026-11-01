@@ -54,12 +54,17 @@ DEFAULT_CONFIG = {
     "translate_only_engine": "offline",
     # Whisper model for dictation (faster-whisper name), see setup-dictation.sh
     "dictation_model": dictation.DEFAULT_MODEL,
+    # last window sizes [width, height] per window ("main", "translate"), updated when the user resizes one;
+    # the position cannot be saved: GTK 4 / Wayland leave window placement to the compositor
+    "window_sizes": {},
     # GTK accelerator syntax, e.g. "<Alt>1", "<Ctrl><Shift>s", "F5"
     "shortcuts": {"correct": "<Alt>1", "shorten": "<Alt>2", "improve": "<Alt>3",
                   "dictate_pl": "<Alt>4", "dictate_en": "<Alt>5"},
 }
 
 LANGS = {"pl": "Polish", "en": "English"}
+
+MONITOR_MARGIN = 48  # px kept free around a restored window so it fits under the panel / within the monitor
 
 SPEAK_SOURCES = {
     "english": "English",
@@ -137,6 +142,14 @@ def save_config(cfg):
     with os.fdopen(fd, "w") as f:
         json.dump(cfg, f, indent=2)
     os.chmod(CONFIG_PATH, 0o600)
+
+
+def saved_window_size(cfg, key):
+    """[width, height] stored for the window `key`, or None when missing / malformed."""
+    size = (cfg.get("window_sizes") or {}).get(key)
+    if isinstance(size, list) and len(size) == 2 and all(isinstance(v, int) and v > 0 for v in size):
+        return size
+    return None
 
 
 def api_key_for(cfg, provider):
@@ -435,17 +448,62 @@ class SettingsWindow(Gtk.Window):
 
 
 class PopupWindow(Gtk.ApplicationWindow):
-    """Window that, when activated, loads text into self.input from the PRIMARY selection or clipboard."""
+    """Window that, when activated, loads text into self.input from the PRIMARY selection or clipboard.
+
+    Its size is remembered in cfg["window_sizes"][window_key]: restored on start (shrunk to the monitor it appears
+    on when it would not fit) and written back on close only when the user changed it."""
+
+    window_key = None
 
     def __init__(self, app, grab=True, **kwargs):
-        super().__init__(application=app, **kwargs)
         self.cfg = load_config()
+        if saved := saved_window_size(self.cfg, self.window_key):
+            kwargs["default_width"], kwargs["default_height"] = saved
+        super().__init__(application=app, **kwargs)
+        self.shown_size = None  # size the window got when mapped; a different size on close means the user resized
         self.last_grabbed = None
         self.grab_pending = grab
         self.speaker = tts.Speaker()
         self.connect("close-request", lambda *_: self.speaker.stop())
+        self.connect("close-request", self.save_window_size)
+        self.connect("map", self.on_map)
         # On Wayland the clipboard can only be read by a focused window, so wait for focus.
         self.connect("notify::is-active", self.on_active_changed)
+
+    def on_map(self, *_):
+        GLib.timeout_add(50, self.fit_to_monitor)
+
+    def fit_to_monitor(self):
+        """Shrink the window when it is larger than the monitor it appeared on (without saving that size)."""
+        width, height = self.get_width(), self.get_height()
+        if not (width and height):
+            return True  # not allocated yet - check again
+        surface = self.get_surface()
+        monitor = surface and self.get_display().get_monitor_at_surface(surface)
+        if monitor:
+            geo = monitor.get_geometry()
+            fit = (min(width, geo.width - MONITOR_MARGIN), min(height, geo.height - MONITOR_MARGIN))
+            if fit != (width, height):
+                self.set_default_size(*fit)
+                GLib.timeout_add(200, self.record_shown_size)  # whatever size the compositor actually granted
+                return False
+        self.record_shown_size()
+        return False
+
+    def record_shown_size(self):
+        self.shown_size = (self.get_width(), self.get_height())
+        return False
+
+    def save_window_size(self, *_):
+        size = (self.get_width(), self.get_height())
+        if self.shown_size and size != self.shown_size and all(size) and not (self.is_maximized() or self.is_fullscreen()):
+            cfg = load_config()  # fresh copy: keep settings another window may have saved meanwhile
+            cfg["window_sizes"] = {**(cfg.get("window_sizes") or {}), self.window_key: list(size)}
+            try:
+                save_config(cfg)
+            except OSError as e:
+                print(f"Cannot save config: {e}", file=sys.stderr)
+        return False
 
     def request_grab(self):
         self.grab_pending = True
@@ -505,6 +563,8 @@ class PopupWindow(Gtk.ApplicationWindow):
 
 
 class MainWindow(PopupWindow):
+    window_key = "main"
+
     def __init__(self, app, grab=True):
         super().__init__(app, grab=grab, title="AI Fixer", default_width=720, default_height=680)
         self.busy = False
@@ -965,6 +1025,8 @@ class MainWindow(PopupWindow):
 class TranslateWindow(PopupWindow):
     """--translate-only: just translates (offline by default), Polish text -> English, anything else -> Polish."""
 
+    window_key = "translate"
+
     def __init__(self, app, grab=True):
         super().__init__(app, grab=grab, title="AI Fixer - Translate", default_width=720, default_height=480)
         self.engine = self.cfg.get("translate_only_engine", "offline")
@@ -1136,7 +1198,7 @@ Options:
 Main window keys (Alt+N configurable): Alt+1/2/3 correct/shorten/improve, Alt+4/5 dictate PL/EN, Ctrl+Enter correct,
 Enter (in the input) run the last action, Alt+Enter new line, Ctrl+Shift+C copy result, Enter stop dictation,
 Esc cancel dictation / close.
-Shortcuts, provider, models and API keys: {CONFIG_PATH}
+Shortcuts, provider, models, API keys and window sizes: {CONFIG_PATH}
 Providers: OpenAI, Anthropic, or a local model via Ollama (any installed model, e.g. {OLLAMA_PULL_HINT})
 Setup: ./install-dependencies.sh (everything), or separately: ./setup-offline.sh (offline translation),
        ./setup-dictation.sh (dictation), ./setup-tts.sh (reading aloud), ./install-shortcut.sh (GNOME shortcuts, see the script header)"""
