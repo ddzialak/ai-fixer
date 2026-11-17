@@ -54,6 +54,12 @@ DEFAULT_CONFIG = {
     "translate_only_engine": "offline",
     # Whisper model for dictation (faster-whisper name), see setup-dictation.sh
     "dictation_model": dictation.DEFAULT_MODEL,
+    # voice typing into the focused window (voice_type.py): correct the text with the AI before pasting,
+    # add a space after it, stop recording automatically after N seconds, keep the model loaded N minutes
+    "voice_type_fix": False,
+    "voice_type_append_space": True,
+    "voice_type_max_seconds": 300,
+    "voice_type_idle_minutes": 15,
     # last window sizes [width, height] per window ("main", "translate"), updated when the user resizes one;
     # the position cannot be saved: GTK 4 / Wayland leave window placement to the compositor
     "window_sizes": {},
@@ -1201,7 +1207,8 @@ Esc cancel dictation / close.
 Shortcuts, provider, models, API keys and window sizes: {CONFIG_PATH}
 Providers: OpenAI, Anthropic, or a local model via Ollama (any installed model, e.g. {OLLAMA_PULL_HINT})
 Setup: ./install-dependencies.sh (everything), or separately: ./setup-offline.sh (offline translation),
-       ./setup-dictation.sh (dictation), ./setup-tts.sh (reading aloud), ./install-shortcut.sh (GNOME shortcuts, see the script header)"""
+       ./setup-dictation.sh (dictation), ./setup-tts.sh (reading aloud), ./install-shortcut.sh (GNOME shortcuts, see the script header)
+Voice typing into any window (no AI Fixer window): ./voice_type.py --help, ./setup-voice-type.sh"""
 
 
 def check_args(argv):

@@ -1,21 +1,21 @@
 #!/usr/bin/env bash
 # Installs everything AI Fixer needs: system packages (GTK4 for Python, PipeWire tools), uv,
 # and the optional local features (offline translation, dictation, text-to-speech) with their models.
-# Usage: ./install-dependencies.sh [offline] [dictation] [tts]   (default: all of them)
+# Usage: ./install-dependencies.sh [offline] [dictation] [tts] [voice-type]   (default: all of them)
 #        ./install-dependencies.sh --system-only                 (only system packages + uv)
 set -euo pipefail
 cd "$(dirname "$0")"
 
 features=("$@")
 if [[ ${#features[@]} -eq 0 ]]; then
-    features=(offline dictation tts)
+    features=(offline dictation tts voice-type)
 elif [[ "${features[*]}" == "--system-only" ]]; then
     features=()
 fi
 for f in "${features[@]}"; do
     case "$f" in
-        offline|dictation|tts) ;;
-        *) echo "Unknown feature '$f'. Usage: $0 [offline] [dictation] [tts] | --system-only"; exit 1 ;;
+        offline|dictation|tts|voice-type) ;;
+        *) echo "Unknown feature '$f'. Usage: $0 [offline] [dictation] [tts] [voice-type] | --system-only"; exit 1 ;;
     esac
 done
 
@@ -40,6 +40,7 @@ for f in "${features[@]}"; do
         offline) echo "==> Offline translation"; ./setup-offline.sh ;;
         dictation) echo "==> Dictation"; ./setup-dictation.sh ;;
         tts) echo "==> Text-to-speech"; ./setup-tts.sh ;;
+        voice-type) echo "==> Voice typing"; ./setup-voice-type.sh ;;
     esac
 done
 

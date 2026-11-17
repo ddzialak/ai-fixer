@@ -4,11 +4,24 @@
 #        ./install-shortcut.sh --translate-only ["<Ctrl><Alt>s"]   - quick (offline) translation window
 #        ./install-shortcut.sh --dictate pl ["<Ctrl><Alt>p"]       - dictate in Polish (+ English translation)
 #        ./install-shortcut.sh --dictate en ["<Ctrl><Alt>e"]       - dictate in English (+ Polish translation)
-#        (press the dictation shortcut once to start recording, again to stop)
+#        ./install-shortcut.sh --type pl ["<Ctrl><Alt>v"]          - voice typing into the focused window (Polish)
+#        ./install-shortcut.sh --type en ["<Ctrl><Alt><Shift>v"]   - voice typing into the focused window (English)
+#        (press the dictation / voice typing shortcut once to start recording, again to stop)
 set -euo pipefail
 
-APP="$(cd "$(dirname "$0")" && pwd)/ai_fixer.py"
-if [[ "${1:-}" == "--translate-only" ]]; then
+HERE="$(cd "$(dirname "$0")" && pwd)"
+APP="$HERE/ai_fixer.py"
+if [[ "${1:-}" == "--type" ]]; then
+    LANG_CODE="${2:-}"
+    case "$LANG_CODE" in
+        pl) BINDING="${3:-<Ctrl><Alt>v}"; NAME="AI Fixer - Voice typing (Polish)" ;;
+        en) BINDING="${3:-<Ctrl><Alt><Shift>v}"; NAME="AI Fixer - Voice typing (English)" ;;
+        *) echo "Usage: $0 --type pl|en [binding]"; exit 1 ;;
+    esac
+    APP="$HERE/voice_type.py"
+    COMMAND="$APP $LANG_CODE"
+    SLOT_ID="ai-fixer-type-$LANG_CODE"
+elif [[ "${1:-}" == "--translate-only" ]]; then
     BINDING="${2:-<Ctrl><Alt>s}"
     COMMAND="$APP --translate-only"
     NAME="AI Fixer - Translate"
